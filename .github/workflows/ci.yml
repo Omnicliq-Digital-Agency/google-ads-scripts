@@ -28,9 +28,10 @@ jobs:
       - run: npm ci --no-fund --no-audit --ignore-scripts
       - run: npm run lint
       - run: npm test
-      - name: Validate required check with a deliberate lint failure
+      - name: Validate required check with a deliberate type failure
         run: |
-          printf 'unresolvedProbe();\n' | ./node_modules/.bin/eslint --stdin --stdin-filename scripts/quality-probe.js
+          printf 'const answer: string = false;\n' > "$RUNNER_TEMP/quality-probe.ts"
+          npm exec --yes --package=typescript@5.9.3 -- tsc --noEmit --skipLibCheck "$RUNNER_TEMP/quality-probe.ts"
 
   ci:
     needs: [project]
