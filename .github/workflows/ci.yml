@@ -27,7 +27,11 @@ jobs:
           package-manager-cache: false
       - run: npm ci --no-fund --no-audit --ignore-scripts
       - run: npm run lint
-      - run: npm test
+      - name: Require executed tests in every script suite
+        run: |
+          reporter="$GITHUB_WORKSPACE/.github/checked_node.mjs"
+          export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=$reporter --test-reporter-destination=stderr"
+          npm test -- tests/*.test.mjs
 
   ci:
     needs: [project]
