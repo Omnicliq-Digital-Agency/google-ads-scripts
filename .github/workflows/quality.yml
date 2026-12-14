@@ -57,7 +57,42 @@ jobs:
           echo "range=$range" >> "$GITHUB_OUTPUT"
           echo "base=$diffbase" >> "$GITHUB_OUTPUT"
 
+      - name: Count changed sources by language
+        env:
+          CHECK_BASE: ${{ steps.scope.outputs.base }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          baseline="$CHECK_BASE"
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            baseline="$(git merge-base HEAD "refs/remotes/origin/$DEFAULT_BRANCH")"
+          fi
+          dir="$RUNNER_TEMP/sources"
+          mkdir "$dir"
+          echo "$baseline" > "$dir/base"
+          git diff -z --no-renames --name-only --diff-filter=AMT "$baseline" HEAD > "$dir/diff"
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              *.py|*.pyi) group=python ;;
+              *.d.ts|*.d.mts|*.d.cts) group=types ;;
+              *.js|*.cjs|*.mjs|*.jsx|*.ts|*.tsx|*.mts|*.cts) group=javascript ;;
+              *.sh|*.bash) group=shell ;;
+              Dockerfile*|*/Dockerfile*|*.dockerfile) group=docker ;;
+              *.tf|*.tf.json|*/templates/*.yaml|*/templates/*.yml|*/k8s/*.yaml|k8s/*.yaml) group=iac ;;
+              *) continue ;;
+            esac
+            [[ -f "$file" && ! -L "$file" ]] || { echo "Expected a regular source file"; exit 1; }
+            printf './%s\0' "$file" >> "$dir/$group"
+          done < "$dir/diff"
+          for group in python javascript types shell docker iac; do
+            touch "$dir/$group"
+            printf '%s: ' "$group"
+            tr -cd '\000' < "$dir/$group" | wc -c
+          done
+          echo 'Type declarations use project type and generation checks.'
+          cat "$dir/python" "$dir/javascript" > "$dir/code"
+
       - name: Install verified release binaries
+        id: tools
         run: |
           tools="$RUNNER_TEMP/quality-tools"
           mkdir -p "$tools"
@@ -65,7 +100,10 @@ jobs:
             local url="$1" digest="$2" name="$3"
             curl --fail --silent --show-error --location --retry 3 "$url" -o "$tools/download"
             echo "$digest  $tools/download" | sha256sum --check -
-            if [[ "$url" == *.tar.gz ]]; then
+            if [[ -n "${4:-}" ]]; then
+              tar -xf "$tools/download" -O "$4" > "$tools/$name"
+              chmod 755 "$tools/$name"
+            elif [[ "$url" == *.tar.gz ]]; then
               tar -xzf "$tools/download" -C "$tools" "$name"
             else
               install -m 755 "$tools/download" "$tools/$name"
@@ -77,24 +115,177 @@ jobs:
             8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 actionlint
           get_tool https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 \
             fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 osv-scanner
+          get_tool https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz \
+            28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 shellcheck shellcheck-v0.12.0/shellcheck
+          dir="$RUNNER_TEMP/sources"
+          if [[ -s "$dir/shell" ]]; then
+            get_tool https://github.com/mvdan/sh/releases/download/v3.14.1/shfmt_v3.14.1_linux_amd64 \
+              76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf shfmt
+          fi
+          if [[ -s "$dir/python" ]]; then
+            get_tool https://github.com/astral-sh/ruff/releases/download/0.17.6/ruff-x86_64-unknown-linux-gnu.tar.gz \
+              94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3 ruff ruff-x86_64-unknown-linux-gnu/ruff
+          fi
+          if [[ -s "$dir/javascript" ]]; then
+            (cd "$tools" && npm install --prefix . --ignore-scripts --no-audit --no-fund oxlint@1.98.0 prettier@3.9.10)
+            echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
+          fi
+          if [[ -s "$dir/code" ]]; then
+            python3 -m venv "$tools/analysis"
+            (cd "$tools" && analysis/bin/python -m pip install --disable-pip-version-check --quiet semgrep==1.186.0)
+            echo "$tools/analysis/bin" >> "$GITHUB_PATH"
+          fi
+          if [[ -s "$dir/docker" ]]; then
+            get_tool https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64 \
+              c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507 hadolint
+          fi
+          if [[ -s "$dir/docker" || -s "$dir/iac" ]]; then
+            get_tool https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz \
+              bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf trivy
+          fi
           echo "$tools" >> "$GITHUB_PATH"
 
       - name: Scan pushed commits for secrets
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         env:
           CHECK_RANGE: ${{ steps.scope.outputs.range }}
         run: gitleaks git --log-opts="$CHECK_RANGE" --redact --no-banner --ignore-gitleaks-allow
 
       - name: Check whitespace and merge markers
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         env:
           CHECK_BASE: ${{ steps.scope.outputs.base }}
         run: git diff --check "$CHECK_BASE" HEAD
 
       - name: Lint Actions workflows and embedded shell
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
           command -v shellcheck
           actionlint -color
 
+      - name: Ruff correctness on changed Python
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          list="$RUNNER_TEMP/sources/python"
+          [[ -s "$list" ]] || { echo 'No Python changes'; exit 0; }
+          xargs -0 ruff check --isolated --no-force-exclude --select E9,F,B006,B008,B023 -- < "$list"
+
+      - name: Oxlint correctness on changed JavaScript and TypeScript
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          dir="$RUNNER_TEMP/sources"
+          [[ -s "$dir/javascript" ]] || { echo 'No JS or TS implementation changes'; exit 0; }
+          echo '{}' > "$dir/oxlint.json"
+          xargs -0 oxlint -c "$dir/oxlint.json" --no-ignore=all -D correctness --deny-warnings -- < "$dir/javascript"
+
+      - name: Check Ruff and Prettier formatting without rewriting source
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          folder = Path(os.environ["RUNNER_TEMP"]) / "sources"
+          base = (folder / "base").read_text().strip()
+          original = set(subprocess.check_output(
+              ["git", "ls-tree", "-r", "--name-only", "-z", base]).split(b"\0"))
+          options = {"semi", "singleQuote", "trailingComma", "tabWidth", "useTabs", "printWidth",
+                     "bracketSpacing", "bracketSameLine", "arrowParens", "endOfLine"}
+          def formatter(file):
+              if file.suffix in (".py", ".pyi"):
+                  return ["ruff", "format", "--stdin-filename", str(file), "-"]
+              # Never load executable settings or plugins in the shared check.
+              conf = next((p / n for p in file.parents for n in (".prettierrc.json", ".prettierrc")
+                           if (p / n).is_file() and not (p / n).is_symlink()), None)
+              config = json.loads(conf.read_text()) if conf else {}
+              safe = folder / "prettier.json"
+              safe.write_text(json.dumps({k: v for k, v in config.items() if k in options}))
+              return ["prettier", "--config", str(safe), "--no-editorconfig", "--ignore-path",
+                      os.devnull, "--stdin-filepath", str(file)]
+
+          blocked = 0
+          files = (folder / "code").read_bytes().split(b"\0")[:-1]
+          for raw in files:
+              path = Path(os.fsdecode(raw))
+              cmd = formatter(path)
+              data = path.read_bytes()
+              if subprocess.check_output(cmd, input=data) == data:
+                  continue
+              if os.fsencode(path) in original:
+                  old = subprocess.check_output(["git", "show", f"{base}:{path}"])
+                  if subprocess.check_output(cmd, input=old) != old:
+                      print(f"::warning::Existing formatting debt in {str(path)!r}")
+                      continue
+              print(f"::error::Format {str(path)!r} using {cmd[0]}")
+              blocked += 1
+          print(f"Checked formatting in {len(files)} source files")
+          if blocked:
+              raise SystemExit(f"{blocked} formatting regressions")
+          PY
+
+      - name: Check changed source with Semgrep
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          dir="$RUNNER_TEMP/sources"
+          [[ -s "$dir/code" ]] || { echo 'No Python, JS or TS changes'; exit 0; }
+          cat > "$dir/policy.yml" <<'YAML'
+          rules:
+            - id: python-debug-statement
+              languages: [python]
+              severity: ERROR
+              message: Remove debugging calls from checked-in code
+              pattern-either:
+                - pattern: breakpoint(...)
+                - pattern: pdb.set_trace(...)
+            - id: javascript-debug-statement
+              languages: [javascript, typescript]
+              severity: ERROR
+              message: Remove the debugger statement
+              pattern: debugger;
+            - id: python-exception-dropped
+              languages: [python]
+              severity: ERROR
+              message: Handle the failure or catch a specific exception
+              pattern-either:
+                - pattern: |
+                    try:
+                      ...
+                    except Exception:
+                      pass
+                - pattern: |
+                    try:
+                      ...
+                    except:
+                      pass
+          YAML
+          configs=(--config "$dir/policy.yml")
+          if [[ -d .semgrep && ! -L .semgrep ]]; then configs+=(--config .semgrep); fi
+          xargs -0 semgrep scan --metrics=off --disable-version-check --no-git-ignore --error --strict \
+            --max-target-bytes 0 "${configs[@]}" -- < "$dir/code"
+
+      - name: Check changed shell scripts with ShellCheck and shfmt
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          list="$RUNNER_TEMP/sources/shell"
+          [[ -s "$list" ]] || { echo 'No shell changes'; exit 0; }
+          xargs -0 shellcheck --severity=warning -- < "$list"
+          xargs -0 shfmt -d -i 2 -ci < "$list"
+
+      - name: Check container and infrastructure changes with Hadolint and Trivy
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          dir="$RUNNER_TEMP/sources"
+          if [[ -s "$dir/docker" ]]; then xargs -0 hadolint --failure-threshold warning < "$dir/docker"; fi
+          [[ -s "$dir/docker" || -s "$dir/iac" ]] || { echo 'No container or infrastructure changes'; exit 0; }
+          mkdir "$dir/infra"
+          while IFS= read -r -d '' item; do
+            mkdir -p "$dir/infra/$(dirname "$item")"
+            cp "$item" "$dir/infra/$item"
+          done < <(cat "$dir/docker" "$dir/iac")
+          trivy config --skip-check-update --skip-version-check --exit-code 1 --severity HIGH,CRITICAL "$dir/infra"
+
       - name: Scan tracked lockfiles and reject new OSV findings
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         env:
           CHECK_BASE: ${{ steps.scope.outputs.base }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
