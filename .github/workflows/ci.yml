@@ -28,10 +28,10 @@ jobs:
       - run: npm ci --no-fund --no-audit --ignore-scripts
       - run: npm run lint
       - run: npm test
-      - name: Validate required check with a deliberate type failure
+      - name: Validate required check with a deliberate test failure
         run: |
-          printf 'const answer: string = false;\n' > "$RUNNER_TEMP/quality-probe.ts"
-          npm exec --yes --package=typescript@5.9.3 -- tsc --noEmit --skipLibCheck "$RUNNER_TEMP/quality-probe.ts"
+          printf 'require("node:test")("quality probe", () => require("node:assert/strict").equal(1, 2));\n' > "$RUNNER_TEMP/probe.cjs"
+          node --test "$RUNNER_TEMP/probe.cjs"
 
   ci:
     needs: [project]
