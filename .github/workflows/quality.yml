@@ -1,0 +1,173 @@
+name: Script quality
+on:
+  workflow_call:
+    inputs:
+      project-success:
+        description: True only when every required caller job succeeded
+        type: boolean
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the pushed revision and determine its full range
+        id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+              base="$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD || true)"
+            fi
+            if [[ -z "${base:-}" || "$base" == "$GITHUB_SHA" ]]; then
+              base="$(git rev-parse --verify HEAD^ 2>/dev/null || true)"
+            fi
+          else
+            git cat-file -e "$BEFORE^{commit}"
+            base="$BEFORE"
+          fi
+          if [[ -n "${base:-}" ]]; then
+            range="$base..$GITHUB_SHA"
+            diffbase="$base"
+          else
+            range="$GITHUB_SHA"
+            diffbase="$(git hash-object -t tree /dev/null)"
+          fi
+          count="$(git rev-list --count "$range")"
+          if [[ "$count" == 0 ]]; then
+            # A reset to an ancestor still needs checks on the target tree.
+            range="$GITHUB_SHA^!"
+            count=1
+          fi
+          echo "Checking $count commit(s) ending at $GITHUB_SHA"
+          echo "range=$range" >> "$GITHUB_OUTPUT"
+          echo "base=$diffbase" >> "$GITHUB_OUTPUT"
+
+      - name: Install verified release binaries
+        run: |
+          tools="$RUNNER_TEMP/quality-tools"
+          mkdir -p "$tools"
+          get_tool() {
+            local url="$1" digest="$2" name="$3"
+            curl --fail --silent --show-error --location --retry 3 "$url" -o "$tools/download"
+            echo "$digest  $tools/download" | sha256sum --check -
+            if [[ "$url" == *.tar.gz ]]; then
+              tar -xzf "$tools/download" -C "$tools" "$name"
+            else
+              install -m 755 "$tools/download" "$tools/$name"
+            fi
+          }
+          get_tool https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb gitleaks
+          get_tool https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 actionlint
+          get_tool https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 \
+            fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 osv-scanner
+          echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Scan pushed commits for secrets
+        env:
+          CHECK_RANGE: ${{ steps.scope.outputs.range }}
+        run: gitleaks git --log-opts="$CHECK_RANGE" --redact --no-banner --ignore-gitleaks-allow
+
+      - name: Check whitespace and merge markers
+        env:
+          CHECK_BASE: ${{ steps.scope.outputs.base }}
+        run: git diff --check "$CHECK_BASE" HEAD
+
+      - name: Lint Actions workflows and embedded shell
+        run: |
+          command -v shellcheck
+          actionlint -color
+
+      - name: Scan tracked lockfiles and reject new OSV findings
+        env:
+          CHECK_BASE: ${{ steps.scope.outputs.base }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def scan(path):
+              proc = subprocess.run(
+                  ["osv-scanner", "scan", "source", "--no-resolve", "--format=json",
+                   "--all-packages", "--lockfile=" + str(path)],
+                  stdout=subprocess.PIPE,
+              )
+              if proc.returncode not in (0, 1):
+                  raise SystemExit(f"OSV scan failed for {path}")
+              packages = [p for r in json.loads(proc.stdout)["results"] for p in r["packages"]]
+              findings = {(p["package"]["name"], p["package"]["version"], v["id"])
+                          for p in packages for v in p.get("vulnerabilities", [])}
+              if not packages or bool(findings) != bool(proc.returncode):
+                  raise SystemExit(f"Incomplete OSV result for {path}")
+              print(f"{path}: {len(packages)} packages, {len(findings)} advisory matches")
+              return findings
+
+          names = {"uv.lock", "package-lock.json", "poetry.lock", "pnpm-lock.yaml", "yarn.lock"}
+          locks = [Path(os.fsdecode(f)) for f in git("ls-files", "-z").split(b"\0")
+                   if f and (Path(os.fsdecode(f)).name in names or
+                             Path(os.fsdecode(f)).match("requirements*.txt"))]
+          if not locks:
+              print("No supported lockfiles in this revision")
+              raise SystemExit(0)
+
+          base = os.environ["CHECK_BASE"]
+          default = os.environ["DEFAULT_BRANCH"]
+          if os.environ["GITHUB_REF"] != "refs/heads/" + default:
+              base = git("merge-base", "HEAD", "refs/remotes/origin/" + default).decode().strip()
+          original = set(git("ls-tree", "-r", "--name-only", "-z", base).split(b"\0"))
+          failures = 0
+          for lock in locks:
+              if lock.is_symlink() or not lock.is_file():
+                  raise SystemExit(f"Expected a regular lockfile: {lock}")
+              current = scan(lock)
+              if not current:
+                  continue
+              previous = set()
+              if os.fsencode(lock) in original:
+                  old = git("show", f"{base}:{lock}")
+                  if old == lock.read_bytes():
+                      previous = current
+                  else:
+                      with tempfile.TemporaryDirectory() as work:
+                          snapshot = Path(work) / lock.name
+                          snapshot.write_bytes(old)
+                          previous = scan(snapshot)
+              for name, version, advisory in sorted(current):
+                  new = (name, version, advisory) not in previous
+                  failures += int(new)
+                  print("New" if new else "Existing", lock, name, version, advisory)
+              if current & previous:
+                  print(f"::warning::{len(current & previous)} existing OSV matches remain in {lock}")
+          if failures:
+              raise SystemExit(f"Found {failures} new dependency advisory matches")
+          PY
+
+      - name: Require successful project checks
+        if: always()
+        env:
+          PROJECT_OK: ${{ inputs.project-success }}
+        run: |
+          if [[ "$PROJECT_OK" != true ]]; then
+            echo "::error::At least one required project check failed, was skipped or was cancelled"
+            exit 1
+          fi

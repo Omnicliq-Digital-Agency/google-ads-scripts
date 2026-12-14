@@ -1,0 +1,13 @@
+{
+  "name": "google-ads-scripts-checks",
+  "private": true,
+  "scripts": {
+    "lint": "eslint scripts --max-warnings 0",
+    "test": "node --test",
+    "check": "npm run lint && npm test"
+  },
+  "devDependencies": {
+    "eslint": "10.12.0",
+    "espree": "11.2.0"
+  }
+}
