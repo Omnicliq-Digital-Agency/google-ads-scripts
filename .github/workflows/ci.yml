@@ -28,6 +28,9 @@ jobs:
       - run: npm ci --no-fund --no-audit --ignore-scripts
       - run: npm run lint
       - run: npm test
+      - name: Validate required check with a deliberate lint failure
+        run: |
+          printf 'unresolvedProbe();\n' | ./node_modules/.bin/eslint --stdin --stdin-filename scripts/quality-probe.js
 
   ci:
     needs: [project]
