@@ -152,6 +152,7 @@ jobs:
           import json
           import os
           import re
+          import shlex
           import subprocess
           import tomllib
           from pathlib import Path
@@ -231,6 +232,100 @@ jobs:
                       if isinstance(item, str):
                           python_requirement(path, item, development=True)
 
+          def check_workflow(path):
+              def shell_commands(source):
+                  source = re.sub(r"\\\n[ \t]*", " ", source)
+                  source = re.sub(r"\$\{\{[^\n]*?\}\}", "__expression__", source)
+                  for line in source.splitlines():
+                      line = re.sub(r"^\s*(?:-\s+)?run:\s*", "", line)
+                      if not re.search(r"\b(?:pip|npm|npx|uv|uvx)\b", line):
+                          continue
+                      lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
+                      lexer.whitespace_split = True
+                      command = []
+                      for token in lexer:
+                          if token and all(char in ";&|()<>" for char in token):
+                              if command:
+                                  yield command
+                              command = []
+                          else:
+                              command.append(token)
+                      if command:
+                          yield command
+
+              def operands(args, options):
+                  pending = iter(args)
+                  for arg in pending:
+                      if arg in options:
+                          next(pending, None)
+                      elif not arg.startswith("-"):
+                          yield arg
+
+              def option_values(args, names):
+                  pending = iter(args)
+                  for arg in pending:
+                      key, sep, value = arg.partition("=")
+                      if key in names:
+                          yield value if sep else next(pending, "")
+
+              def npm_requirement(spec):
+                  match = re.fullmatch(r"(@[^/@]+/[^@]+|[^@]+)(?:@(.*))?", spec)
+                  if match and match[1] in js:
+                      verify(path, match[1], match[2], js[match[1]])
+
+              def uv_tool(spec):
+                  name, _, version = spec.partition("@")
+                  name = name.lower().replace("_", "-")
+                  if name in python:
+                      verify(path, name, version, python[name])
+
+              for command in shell_commands(path.read_text()):
+                  first = Path(command[0]).name
+                  if first in ("echo", "printf"):
+                      continue
+                  for index, word in enumerate(command):
+                      args = command[index + 1:]
+                      if not args:
+                          break
+                      if word in ("pip", "pip3") and args[0] == "install":
+                          options = {"-r", "--requirement", "-c", "--constraint", "-e", "--editable",
+                                     "--index-url", "-i", "--extra-index-url", "--target", "-t",
+                                     "--find-links", "-f", "--trusted-host", "--python"}
+                          for spec in operands(args[1:], options):
+                              python_requirement(path, spec)
+                          break
+                      if word == "npm" and args[0] in ("install", "i", "add"):
+                          for spec in operands(args[1:], {"--prefix", "--workspace", "-w", "--registry"}):
+                              npm_requirement(spec)
+                          break
+                      if word == "uvx" or (word == "uv" and args[:2] == ["tool", "run"]):
+                          tool_args = args if word == "uvx" else args[2:]
+                          sources = list(option_values(tool_args, {"--from"}))
+                          if sources:
+                              for spec in sources:
+                                  uv_tool(spec)
+                          else:
+                              uv_tool(next(operands(tool_args, {"--python", "-p", "--with"}), ""))
+                          for spec in option_values(tool_args, {"--with"}):
+                              python_requirement(path, spec)
+                          break
+                      if word == "npx" or (word == "npm" and args[0] in ("exec", "x")):
+                          tool_args = args if word == "npx" else args[1:]
+                          specs = list(option_values(tool_args, {"--package", "-p"}))
+                          if specs:
+                              for spec in specs:
+                                  npm_requirement(spec)
+                          else:
+                              npm_requirement(next(operands(tool_args, {"--cache", "--registry"}), ""))
+                          break
+                      if word == "uv" and args[0] == "run":
+                          for pos, arg in enumerate(args[1:], 1):
+                              if arg == "--with" and pos + 1 < len(args):
+                                  python_requirement(path, args[pos + 1])
+                              elif arg.startswith("--with="):
+                                  python_requirement(path, arg.removeprefix("--with="))
+                          break
+
           files = subprocess.check_output([
               "git", "ls-files", "-z", "--", "*package.json", "*pyproject.toml",
               "*requirements*.txt", "*requirements*.in", ".github/workflows/ci.yml",
@@ -247,11 +342,7 @@ jobs:
                   for line in path.read_text(encoding="utf-8").splitlines():
                       python_requirement(path, line)
               elif path.name == "ci.yml":
-                  for name, version in re.findall(r"(?<![\w-])([\w-]+)(?:==|@)(\d+(?:\.\d+)+)", path.read_text()):
-                      if name in python:
-                          verify(path, name, version, python[name])
-                      elif name in js:
-                          verify(path, name, version, js[name])
+                  check_workflow(path)
 
           print(f"Verified {checks} tool declarations")
           if errors:
