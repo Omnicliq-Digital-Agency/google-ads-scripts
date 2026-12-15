@@ -123,11 +123,11 @@ jobs:
               76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf shfmt
           fi
           if [[ -s "$dir/python" ]]; then
-            get_tool https://github.com/astral-sh/ruff/releases/download/0.17.6/ruff-x86_64-unknown-linux-gnu.tar.gz \
-              94b33791f48cd54ab35ad673a443a5c001d3e6d87effeaba9899070b700d45f3 ruff ruff-x86_64-unknown-linux-gnu/ruff
+            get_tool https://github.com/astral-sh/ruff/releases/download/0.17.7/ruff-x86_64-unknown-linux-gnu.tar.gz \
+              1dedddb9cf7cf14b1e15192a5b8fc916a0fcab9517ada3a1a861f9cbcdd3a3cf ruff ruff-x86_64-unknown-linux-gnu/ruff
           fi
           if [[ -s "$dir/javascript" ]]; then
-            (cd "$tools" && npm install --prefix . --ignore-scripts --no-audit --no-fund oxlint@1.98.0 prettier@3.9.10)
+            (cd "$tools" && npm install --prefix . --ignore-scripts --no-audit --no-fund oxlint@1.98.0 prettier@3.10.3)
             echo "$tools/node_modules/.bin" >> "$GITHUB_PATH"
           fi
           if [[ -s "$dir/code" ]]; then
@@ -144,6 +144,119 @@ jobs:
               bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf trivy
           fi
           echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Verify direct quality tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          js = {
+              "@eslint/js": "10.0.1",
+              "@playwright/test": "1.64.1",
+              "playwright": "1.64.1",
+              "@typescript-eslint/eslint-plugin": "8.76.0",
+              "@typescript-eslint/parser": "8.76.0",
+              "dependency-cruiser": "18.9.1",
+              "eslint": "10.17.0",
+              "eslint-config-next": "16.5.1",
+              "eslint-plugin-import-x": "4.20.2",
+              "eslint-plugin-security": "4.2.1",
+              "eslint-plugin-sonarjs": "4.2.3",
+              "eslint-plugin-unicorn": "81.0.2",
+              "espree": "11.2.0",
+              "knip": "6.41.0",
+              "oxlint": "1.98.0",
+              "prettier": "3.10.3",
+              "prettier-plugin-astro": "1.1.2",
+              "prettier-plugin-tailwindcss": "0.8.1",
+              "stylelint": "18.2.0",
+              "stylelint-config-standard": "41.1.0",
+              "tsx": "4.23.16",
+              "typescript": "5.9.3",
+              "typescript-eslint": "8.76.0",
+              "vitest": "5.0.5",
+              "wrangler": "4.173.1",
+          }
+          python = {
+              "coverage": "7.18.0",
+              "import-linter": "2.15",
+              "mypy": "2.4.1",
+              "pip-audit": "2.10.0",
+              "pyright": "1.1.414",
+              "pytest": "9.2.0",
+              "pytest-asyncio": "1.5.0",
+              "ruff": "0.17.7",
+              "sqlfluff": "4.6.0",
+              "vulture": "2.16",
+              "yamllint": "1.38.0",
+          }
+          checks = 0
+          errors = []
+
+          def verify(path, name, actual, expected):
+              global checks
+              checks += 1
+              if actual != expected:
+                  errors.append(f"{path}: {name} must use {expected}")
+
+          def python_requirement(path, item, *, development=False):
+              match = re.match(r"^([\w.-]+)(?:\[[^]]+\])?\s*([^;#\s]*)", item.strip())
+              if not match:
+                  return
+              name = match[1].lower().replace("_", "-")
+              if development and name == "playwright":
+                  verify(path, name, match[2], "==" + js[name])
+              elif name in python:
+                  verify(path, name, match[2], "==" + python[name])
+
+          def check_package(path):
+              package = json.loads(path.read_bytes())
+              for group in ("dependencies", "devDependencies"):
+                  for name, spec in package.get(group, {}).items():
+                      if name in js:
+                          verify(path, name, spec, js[name])
+
+          def check_project(path):
+              data = tomllib.loads(path.read_text(encoding="utf-8"))
+              groups = list(data.get("dependency-groups", {}).values())
+              groups.extend(data.get("project", {}).get("optional-dependencies", {}).values())
+              for group in groups:
+                  for item in group:
+                      if isinstance(item, str):
+                          python_requirement(path, item, development=True)
+
+          files = subprocess.check_output([
+              "git", "ls-files", "-z", "--", "*package.json", "*pyproject.toml",
+              "*requirements*.txt", "*requirements*.in", ".github/workflows/ci.yml",
+          ])
+          for raw in files.split(b"\0")[:-1]:
+              path = Path(os.fsdecode(raw))
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit(f"Expected regular file: {path}")
+              if path.name == "package.json":
+                  check_package(path)
+              elif path.name == "pyproject.toml":
+                  check_project(path)
+              elif path.name.startswith("requirements"):
+                  for line in path.read_text(encoding="utf-8").splitlines():
+                      python_requirement(path, line)
+              elif path.name == "ci.yml":
+                  for name, version in re.findall(r"(?<![\w-])([\w-]+)(?:==|@)(\d+(?:\.\d+)+)", path.read_text()):
+                      if name in python:
+                          verify(path, name, version, python[name])
+                      elif name in js:
+                          verify(path, name, version, js[name])
+
+          print(f"Verified {checks} tool declarations")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          PYTHON
 
       - name: Scan pushed commits for secrets
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
@@ -336,12 +449,23 @@ jobs:
               previous = set()
               if os.fsencode(lock) in original:
                   old = git("show", f"{base}:{lock}")
-                  if old == lock.read_bytes():
+                  # Relative -r and -c entries depend on files outside the manifest.
+                  requirements = lock.match("requirements*.txt")
+                  if not requirements and old == lock.read_bytes():
                       previous = current
                   else:
                       with tempfile.TemporaryDirectory() as work:
-                          snapshot = Path(work) / lock.name
+                          snapshot = Path(work) / lock
+                          snapshot.parent.mkdir(parents=True, exist_ok=True)
                           snapshot.write_bytes(old)
+                          if requirements:
+                              for raw in sorted(original):
+                                  sibling = Path(os.fsdecode(raw))
+                                  if sibling == lock or sibling.suffix not in (".txt", ".in", ".pip"):
+                                      continue
+                                  dest = Path(work) / sibling
+                                  dest.parent.mkdir(parents=True, exist_ok=True)
+                                  dest.write_bytes(git("show", f"{base}:{sibling}"))
                           previous = scan(snapshot)
               for name, version, advisory in sorted(current):
                   new = (name, version, advisory) not in previous
